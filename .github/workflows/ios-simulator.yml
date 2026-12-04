@@ -1,0 +1,123 @@
+name: iOS Simulator Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/ios-simulator]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ios-simulator-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build HuLa for Apple Silicon Simulator
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      npm_config_registry: https://registry.npmjs.org/
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check Xcode and runner architecture
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-path
+          xcrun simctl list runtimes
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ios-simulator-arm64
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build embedded iOS frontend
+        env:
+          TAURI_ENV_PLATFORM: ios
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          pnpm exec vite build --emptyOutDir
+          pnpm exec vue-tsc --noEmit
+          test -s dist/index.html
+
+      - name: Disable certificate signing for the simulator
+        run: |
+          # Tauri starts xcodebuild with a filtered environment, so set the
+          # SDK-scoped build setting in this runner's temporary checkout.
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          project = Path('src-tauri/gen/apple/hula.xcodeproj/project.pbxproj')
+          source, count = re.subn(
+              r'^([\t ]*)CODE_SIGN_IDENTITY = "iPhone Developer";$',
+              r'\g<0>\n\1"CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]" = NO;',
+              project.read_text(),
+              flags=re.MULTILINE,
+          )
+          if count != 2:
+              raise SystemExit('Expected signing settings for the iOS debug and release configurations')
+          project.write_text(source)
+          PY
+
+      - name: Build iOS Simulator app
+        env:
+          # Keep the trial build within the hosted runner's memory and disk limits.
+          CARGO_PROFILE_RELEASE_LTO: 'false'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_RELEASE_INCREMENTAL: 'false'
+        run: |
+          pnpm exec tauri ios build --ci --target aarch64-sim \
+            --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Verify and archive the simulator app
+        run: |
+          app=src-tauri/gen/apple/build/arm64-sim/HuLa.app
+          test -f "$app/Info.plist"
+          test -f "$app/assets/configuration/base.yaml"
+          test -f "$app/assets/configuration/local.yaml"
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
+          test "$bundle_id" = com.hula.ios
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
+          test -x "$app/$executable"
+          xcrun lipo -verify_arch arm64 "$app/$executable"
+          xcrun vtool -show-build "$app/$executable" | grep -E 'platform[[:space:]]+IOSSIMULATOR'
+          codesign --force --sign - "$app"
+          codesign --verify "$app"
+          mkdir -p artifacts
+          ditto -c -k --sequesterRsrc --keepParent "$app" artifacts/HuLa-iOS-Simulator-arm64.zip
+
+      - name: Upload simulator app
+        uses: actions/upload-artifact@v4
+        with:
+          name: HuLa-iOS-Simulator-arm64
+          path: artifacts/HuLa-iOS-Simulator-arm64.zip
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
